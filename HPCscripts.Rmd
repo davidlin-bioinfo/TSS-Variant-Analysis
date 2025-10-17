@@ -1,0 +1,397 @@
+## 0. Load package
+```{r}
+library(dplyr)
+library(VariantAnnotation)
+library(GenomicRanges)
+library(GenomeInfoDb)
+#library(clusterProfiler)#KEGG
+library(ggplot2)
+#library(enrichplot)
+#library(VennDiagram)
+library(Rsamtools)
+library(data.table)
+```
+
+##1.1Load files
+```{r}
+#VCF files list
+vcf_list <- list.files(
+  path = "/home/zlin/re_gecip/cancer_colorectal/analysisResults/13.driverAnalysis/VEP_GRCh38_101/output",
+  pattern = "\\.vcf.gz$",  
+  full.names = TRUE
+)
+
+#Load DIP 需要根据实际路径添加！
+#Load non-DIP
+```
+
+##1.2. GRange对象
+```{r}
+non_dip_gr <- GRanges(
+  seqnames = exclude_dip$chrom,    # 染色体名称
+  ranges = IRanges(
+    start = exclude_dip$start ,  # 起始位点
+    end = exclude_dip$end ,     # 终止位点
+    GName = exclude_dip$geneName,
+    label = exclude_dip$label
+  ),
+  strand = exclude_dip$strand        # 正负链
+)
+
+dip_gr <- GRanges(
+  seqnames = with_genename$chrom,    # 染色体名称
+  ranges = IRanges(
+    start = with_genename$start ,  # 起始位点
+    end = with_genename$end ,     # 终止位点
+    GName = with_genename$geneName,
+    label = with_genename$lable
+  ),
+  strand = with_genename$strand        # 正负链
+)
+
+
+flank_tss <- function(gr, flank_width = 5) {
+  upstream <- flank(gr, width = flank_width, ignore.strand = FALSE)
+  downstream <- flank(gr, width = flank_width, start = FALSE, ignore.strand = FALSE)
+  flank_sites <- c(upstream, downstream)
+  return(flank_sites)
+}
+
+# 示例调用
+flank_dip_gr <- create_flank_tss(dip_gr)
+flank_non_dip_gr <- create_flank_tss(non_dip_gr)
+
+
+# Set range for using ScanVcfParam/speed up progress
+non_dip_param <- ScanVcfParam(which = non_dip_gr)
+dip_param <- ScanVcfParam(which = dip_gr)
+flank_dip_param <- ScanVcfParam(which = flank_dip_gr)
+flank_non_dip_param <- ScanVcfParam(which = flank_non_dip_gr)
+
+
+# Prepare empty lists to store VCF objects
+nondip_vcf_list <- vector("list", length(vcf_files))
+dip_vcf_list <- vector("list", length(vcf_files))
+flank_dip_vcf_list <- vector("list", length(vcf_files))
+flank_non_dip_vcf_list <- vector("list", length(vcf_files))
+```
+
+##2.1 Loop through 2023 VCF files
+```{r}
+# Function to read VCF files and store them in a list
+read_vcf_list <- function(vcf_files, param) {
+  vcf_list <- vector("list", length(vcf_files))
+  
+  for (i in seq_along(vcf_files)) {
+    tbx <- TabixFile(vcf_files[i])
+    vcf <- readVcf(tbx, genome = "hg38", param = param)
+    vcf_list[[i]] <- vcf
+    message("Processed: ", i, "/", length(vcf_files))
+  }
+  
+  return(vcf_list)
+}
+
+# Run function for both non-DIP and DIP VCF files
+nondip_vcf_list <- read_vcf_list(vcf_files, param = non_dip_param)  #vcf_files should change to the real list
+dip_vcf_list <- read_vcf_list(vcf_files, param = dip_param)
+flank_dip_vcf_list <- read_vcf_list(vcf_files, param = flank_dip_param)
+flank_non_dip_vcf_list <- read_vcf_list(vcf_files, param = flank_non_dip_param)
+```
+
+##2.2 Filter out empty VCF
+```{r}
+non_empty_idx <- sapply(nondip_vcf_list, function(vcf) nrow(vcf) > 0)
+nondip_vcf_list <- nondip_vcf_list[non_empty_idx]
+
+dip_empty_idx <- sapply(dip_vcf_list, function(vcf) nrow(vcf) > 0)
+dip_vcf_list <- dip_vcf_list[dip_empty_idx]
+```
+
+##2.3 Extract all information into dataframe with out geno() information
+```{r}
+extract_all_vcf_info <- function(vcf) {
+  if (length(vcf) == 0) return(NULL)  # 空对象跳过
+  
+  pos_info <- rowRanges(vcf)
+  fixed_df <- as.data.frame(fixed(vcf))
+  info_df  <- as.data.frame(info(vcf))
+  
+  # 提取 CHROM 和 POS
+  chrom <- as.character(seqnames(pos_info))
+  pos   <- start(pos_info)
+  
+  # 提取 REF 和 ALT
+  ref <- as.character(ref(vcf))
+  alt <- as.character(unlist(alt(vcf)))
+  
+  # 合并所有字段
+  full_df <- data.frame(
+    CHROM = chrom,
+    POS = pos,
+    REF = ref,
+    ALT = alt,
+    fixed_df,
+    info_df,
+    stringsAsFactors = FALSE
+  )
+  
+  return(full_df)
+}
+
+
+nondipvcf_data <- lapply(nondip_vcf_list, extract_all_vcf_info)
+dipvcf_data <- lapply(dip_vcf_list, extract_all_vcf_info)
+flankdipvcf_data <- lapply(flank_dip_vcf_list, extract_all_vcf_info)
+flanknondipvcf_data <- lapply(flank_non_dip_vcf_list, extract_all_vcf_info)
+
+nondipvcf_df        <- do.call(rbind, nondipvcf_data)
+dipvcf_df           <- do.call(rbind, dipvcf_data)
+flankdipvcf_df      <- do.call(rbind, flankdipvcf_data)
+flanknondipvcf_df   <- do.call(rbind, flanknondipvcf_data)
+
+write_clean_csv <- function(df, file) {
+  df_fixed <- as.data.frame(
+    lapply(df, function(col) {
+      if (is.list(col)) sapply(col, toString) else col
+    }),
+    stringsAsFactors = FALSE
+  )
+  write.csv(df_fixed, file = file, row.names = FALSE)
+}
+
+write_raw_csv(nondipvcf_df,       "nondip_variants.csv")
+write_raw_csv(dipvcf_df,          "dip_variants.csv")
+write_raw_csv(flankdipvcf_df,     "flank_dip_variants.csv")
+write_raw_csv(flanknondipvcf_df,  "flank_nondip_variants.csv")
+
+#all_vcf_data <- do.call(rbind, all_vcf_data)  # 合并成一个完整表格
+#write.csv(all_vcf_data, file = "all_nondip_vcf_info.csv", row.names = FALSE)
+
+```
+
+#3.Plot
+```{r}
+
+```
+
+
+##3. Combine VCF
+```{r}
+## ---------- 核心后处理函数 ----------
+vcf_list_to_snv_gr <- function(vcf_list) {
+  gr_parts <- lapply(vcf_list, function(vcf) {
+    if (length(vcf) == 0) return(NULL)                # 空文件跳过
+    
+    rr   <- rowRanges(vcf)                            # 变异坐标
+    ref  <- as.character(ref(vcf))                    # REF
+    alt  <- as.character(unlist(alt(vcf)))            # ALT
+    filt <- fixed(vcf)$FILTER                         # FILTER
+    
+    keep <- (filt == "PASS") & (nchar(ref) == 1) & (nchar(alt) == 1)  # SNV + PASS
+    if (!any(keep)) return(NULL)
+    
+    rr_keep <- rr[keep]                               # 只留合格位点
+    mcols(rr_keep)$FILTER <- filt[keep]               # 可保留 FILTER 信息
+    rr_keep
+  })
+  
+  gr_parts <- gr_parts[!sapply(gr_parts, is.null)]    # 去掉 NULL
+  if (length(gr_parts) == 0) return(GRanges())        # 全空就返回空对象
+  
+  do.call(c, gr_parts)                                # 合并成一个 GRanges
+}
+
+## ---------- 对两份列表分别处理 ----------
+nondip_snv_gr <- vcf_list_to_snv_gr(nondip_vcf_list)
+dip_snv_gr    <- vcf_list_to_snv_gr(dip_vcf_list)
+
+## ---------- 查看结果 ----------
+nondip_snv_gr          # 合并后、仅 PASS-SNV 的 non-DIP 区域变异
+dip_snv_gr             # 合并后、仅 PASS-SNV 的   DIP 区域变异
+length(nondip_snv_gr)  # 统计位点数
+length(dip_snv_gr)
+```
+
+```{r}
+nondip_df <- as.data.frame(nondip_snv_gr)
+dip_df    <- as.data.frame(dip_snv_gr)
+
+
+```
+
+
+
+
+include info
+```{r}
+# Make a table
+df <- data.frame(
+  Group   = rep(c("TSS", "Flanking"), each = 4),
+  Label   = rep(c("YC", "YR"),         times = 4),
+  Type    = rep(c("Dual", "Non-Dual"), each  = 2, times = 2),
+  Mutated = c(37, 29, 2, 80, 4943, 5127, 526, 1728),
+  Total   = c(1668, 1667, 239, 6778, 1668, 1667, 239, 6778)
+)
+
+# percentage
+df <- df %>%
+  mutate(
+    Percent   = round(Mutated / Total * 100, 2),
+    LabelText = paste0(Mutated, " (", Percent, "%)")
+  )
+
+# plots
+ggplot(df, aes(x = Group, y = Percent, fill = Label)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  geom_text(
+    aes(label = LabelText),
+    vjust = -0.3,
+    position = position_dodge(width = 0.8),
+    size = 3.5
+  ) +
+  facet_grid(. ~ Type) +
+  scale_fill_manual(values = c("YC" = "red", "YR" = "blue")) +
+  labs(
+    title     = "Mutation Percentage at YR and YC Sites",
+    subtitle  = "Comparison between Dual and Non-Dual Promoters",
+    x         = "Region",
+    y         = "Mutated (%)",
+    fill      = ""
+  ) +
+  theme_minimal()
+```
+
+filter
+```{r}
+filter_snv_pass_criteria <- function(df) {
+  if (is.null(df)) return(NULL)
+  
+  df <- df[
+    df$FILTER == "PASS" &
+    nchar(df$REF) == 1 & nchar(df$ALT) == 1 &                   # SNV 判定
+    df$Tumour_BAF > 0.1 ,
+    ]
+  
+  return(df)
+}
+nondip_df <- filter_snv_pass_criteria(nondipvcf_df)
+dip_df <- filter_snv_pass_criteria(dipvcf_df)
+flank_dip_df <- filter_snv_pass_criteria(flankdipvcf_df)
+flank_non_dip_df <- filter_snv_pass_criteria(flanknondipvcf_df)
+```
+Save results
+```{r}
+write_clean_csv <- function(df, file) {
+  df_fixed <- as.data.frame(
+    lapply(df, function(col) {
+      if (is.list(col)) sapply(col, toString) else col
+    }),
+    stringsAsFactors = FALSE
+  )
+  
+  write.csv(df_fixed, file = file, row.names = FALSE)
+}
+
+write_clean_csv(nondip_df, "nondip_snv_pass.csv")
+write_clean_csv(dip_df, "dip_snv_pass.csv")
+write_clean_csv(flank_dip_df, "flank_dip_snv_pass.csv")
+write_clean_csv(flank_non_dip_df, "flank_non_dip_snv_pass.csv")
+```
+add label &genename
+```{r}
+create_gr_from_df <- function(df) {
+  gr <- GRanges(
+    seqnames = df$CHROM,
+    ranges = IRanges(start = df$POS, end = df$POS),
+    REF = df$REF,
+    ALT = df$ALT
+  )
+  return(gr)
+}
+
+rs_nondip_gr <- create_gr_from_df(nondip_df)
+rs_dip_gr <- create_gr_from_df(dip_df)
+rs_flank_dip_gr <- create_gr_from_df(flank_dip_df)
+rs_flank_non_dip_gr <- create_gr_from_df(flank_non_dip_df)
+
+hits_one <- findOverlaps(rs_nondip_gr, non_dip_gr)
+hits_two <- findOverlaps(rs_dip_gr, dip_gr)
+hits_flank_one <- findOverlaps(rs_flank_dip_gr, flank_dip_gr)
+hits_flank_two <- findOverlaps(rs_flank_non_dip_gr, flank_non_dip_gr)
+```
+
+plot
+```{r}
+library(dplyr)
+library(ggplot2)
+
+plot_repeats_by_label <- function(df, title = "Count of Repeats by Label (YC vs YR)") {
+  df_flagged <- df %>%
+    dplyr::group_by(seqnames, start) %>%
+    dplyr::mutate(count = dplyr::n()) %>%
+    dplyr::ungroup() %>%
+    dplyr::mutate(is_repeat = ifelse(count > 1, "yes", "no"))
+  
+  plot_data <- df_flagged %>%
+    dplyr::filter(is_repeat == "yes") %>%
+    dplyr::count(label)
+  
+  ggplot(plot_data, aes(x = label, y = n, fill = label)) +
+    geom_bar(stat = "identity", position = "dodge") +
+    scale_fill_manual(values = c("YC" = "red", "YR" = "blue")) +
+    labs(
+      title = title,
+      x = "Label",
+      y = "Count"
+    ) +
+    theme_minimal()
+}
+
+
+plot_repeats_by_label(merged_dip, title = "Dual Region Repeats")
+plot_repeats_by_label(merged_non, title = "Non-Dual Region Repeats")
+```
+
+```{r}
+# 原始数据
+df <- data.frame(
+  Group   = rep(c("TSS", "Flanking", "Control"), each = 4),
+  Label   = rep(c("YC", "YR"), times = 6),
+  Type    = rep(c("DIPs", "SIPs"), each = 2, times = 3),
+  Mutated = c(77, 64, 20, 486, 392, 408, 54, 1500, 309, 300, 45, 1337),
+  Total   = c(3336, 3334, 478, 13556, 16680, 16670, 2390, 67780, 16680, 16670, 2390, 67780)
+)
+
+# 计算百分比 + 添加标签
+df <- df %>%
+  mutate(
+    Percent   = round(Mutated / Total * 100, 2),
+    LabelText = paste0(Mutated)
+  )
+
+# 绘图
+ggplot(df, aes(x = Group, y = Percent, fill = Label)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+  geom_text(
+    aes(label = LabelText),
+    vjust = -0.3,
+    position = position_dodge(width = 0.8),
+    size = 3.5
+  ) +
+  facet_grid(. ~ Type) +
+  scale_fill_manual(values = c("YC" = "red", "YR" = "blue")) +
+  labs(
+    title    = "Mutation Percentage at YR and YC Sites",
+    subtitle = "Comparison between DIPs and SIPs",
+    x        = "Region",
+    y        = "Percentage of bases mutated (%)",
+    fill     = ""
+  ) +
+  theme_minimal()+
+theme(
+  axis.text.y = element_text(face = "bold",size = 15)
+
+)
+```
+

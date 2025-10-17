@@ -1,0 +1,714 @@
+# 0.Prepartion
+## 0.1 Load package
+```{r}
+library(dplyr)
+library(VariantAnnotation)
+library(GenomicRanges)
+library(GenomeInfoDb)
+library(clusterProfiler)#KEGG
+library(ggplot2)
+library(clusterProfiler)
+library(enrichplot)
+library(VennDiagram)
+```
+
+# 1. Data Preparation
+## 1.1 Read ccid
+```{r}
+ccid <- read.csv('david_dual_1667.csv')
+```
+
+## 1.2 Extract data from CTSSs
+```{r}
+filtered_CTSSs <- CTSSs %>%
+  filter(ccID %in% ccid$x)
+```
+
+## 1.3 BED file
+### 1.3.1 Make BED :1.each ccid keep topyc and topyr each
+```{r}
+#1.Only extract start end ..
+bed_prepare<- filtered_CTSSs[,-c(4,6,11)]
+
+#2.give lables YC and YR
+bed_prepare <- bed_prepare %>% 
+  mutate(lable = case_when(isYC ~ "YC", isYR ~ "YR"))
+
+#3.exclude na
+bed_prepare <- na.omit(bed_prepare)
+
+table(bed_prepare$lable)
+
+#简化表格
+bed_prepare <- bed_prepare[,-c(7,8)]
+
+#4.Get Max or Mean?
+bed_prepare$MaxValue <- apply(bed_prepare[,7:10], 1, mean) #change from max to mean
+bed_prepare_max <- bed_prepare[, -c(7:10)]
+
+
+bed_result <- bed_prepare_max %>%
+  group_by(ccID, lable) %>%
+  filter(MaxValue == max(MaxValue))%>%
+  ungroup()
+
+# bed_result <- bed_prepare %>%
+#   group_by(ccID, lable) %>%
+#   slice_max(MaxValue , n= 1, with_ties = F) %>%
+#   ungroup()
+
+#找出来ccid非2的组
+which(table(bed_result$ccID) != 2) #should change to average?
+
+#write.table(bed_result, "1.bed", sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+```
+### 1.3.2 Add geneName&label&chromo for further analysis
+```{r}
+df2_selected <- DualGenesPromotersCC[, c("ccID", "geneName")]
+df2_selected_unique <- df2_selected[!duplicated(df2_selected$ccID), ]
+with_genename <- merge(bed_result, df2_selected_unique, by = "ccID", all.x = TRUE)
+
+genename <- unique(with_genename$geneName)
+
+with_genename$chrom <- gsub("^chr", "", with_genename$chrom) 
+```
+
+
+### 1.3.3 Create GRanges对象
+```{r}
+library(GenomicRanges)
+
+# 假设 'with_genename' 是包含基因信息的数据框，已经有染色体名称、起始和终止位点、基因名称、标签和链方向等字段
+
+# 创建 GRanges 对象
+bed_gr <- GRanges(
+  seqnames = with_genename$chrom,    # 染色体名称
+  ranges = IRanges(
+    start = with_genename$start ,  # 起始位点
+    end = with_genename$end ,     # 终止位点
+    GName = with_genename$geneName,
+    label = with_genename$lable
+  ),
+  strand = with_genename$strand        # 正负链
+)
+
+# 1. 分析转录起始位点（TSS）区域：包括start和end两个位点，考虑正负链
+tss_gr <- GRanges(
+  seqnames = with_genename$chrom,
+  ranges = IRanges(start = with_genename$end, end = with_genename$end),
+  strand = with_genename$strand,
+  GName = with_genename$geneName,
+  label = with_genename$lable
+)
+
+# 打印转录起始位点（TSS）
+tss_gr
+
+# 2. 包括起始位点的flanking区域：扩展100bp上游和下游区域，考虑正负链
+flank_gr_tss <- flank(bed_gr, width = 100, both = TRUE,ignore.strand = FALSE)  # both=TRUE 表示扩展上下游区域,ignore这个位置是个bug
+
+#3.upstream
+upstream_gr <- flank(bed_gr, 100, ignore.strand = F) # 默认扩展的方向是上游
+
+#4.downstream
+downstream_gr <- flank(bed_gr, 100, start=FALSE, ignore.strand = F)  # 默认扩展的方向是下游 https://support.bioconductor.org/p/72406/
+
+#print(downstream_gr_strand)
+#print(downstream_gr)
+
+#5.up&downstream without TSS
+flank_gr_notss <- c(upstream_gr, downstream_gr)
+
+print(tss_gr)
+print(bed_gr)
+print(flank_gr_notss)
+
+
+```
+
+
+## 1.4 VCF
+### 1.4.1 READ VCF 文件 
+```{r}
+# 指定文件路径
+clinvcfile <- "clinvar_20241208.vcf.gz"
+clinsnpvcfile <- "SNPs_only_clinvar_20241208.vcf.gz"
+
+# 读取 VCF 文件
+clinvar <- readVcf(clinvcfile, genome = "hg38")  # 根据数据指定基因组版本，如 "hg19" 或 "hg38"
+clinsnp <- readVcf(clinsnpvcfile, genome = "hg38")  # 根据数据指定基因组版本，如 "hg19" 或 "hg38"
+```
+
+### 1.4.2 创建 GRanges 对象VCF
+```{r}
+vcf_gr <- granges(clinvar)
+vcf_gr
+
+snp_gr <- granges(clinsnp)
+snp_gr
+```
+
+## 1.5 Overlap 
+```{r}
+# 找到重叠
+overlaps <- findOverlaps(tss_gr, snp_gr)
+overlaps_flank <- findOverlaps(flank_gr_notss, snp_gr)
+overlaps_dual <- findOverlaps(bed_gr, snp_gr)
+overlaps_flank_tss <- findOverlaps(flank_gr_tss, snp_gr)
+
+# 提取重叠信息
+bed_tss_hits <- tss_gr[queryHits(overlaps)]#bed_gr可能需要修改
+vcf_tss_hits <- vcf_gr[subjectHits(overlaps)]
+
+bed_flank_hits <- flank_gr_notss[queryHits(overlaps_flank)]
+vcf_flank_hits <- vcf_gr[subjectHits(overlaps_flank)]
+
+bed_dual_hits <- bed_gr[queryHits(overlaps_dual)]
+vcf_dual_hits <- vcf_gr[subjectHits(overlaps_dual)]
+
+bed_flank_tss_hits <- flank_gr_tss[queryHits(overlaps_flank_tss)]
+vcf_flank_tss_hits <- vcf_gr[subjectHits(overlaps_flank_tss)]
+
+print(bed_tss_hits)
+print(bed_dual_hits)
+print(bed_flank_hits)
+print(bed_flank_tss_hits)
+
+# df <- as.data.frame(bed_flank_hits)
+# write.csv(df, file = "bed_flank_hits.csv", row.names = FALSE)
+```
+
+### 1.5.1 Check overlap
+```{r}
+#unique(bed_hits$GName)
+overlap_genes<- function(overlapped){
+bed_hits_df <- as.data.frame(mcols(overlapped))
+
+# 提取 YC 和 YR 分别的基因（去重）
+genes_YC <- bed_hits_df %>%
+  filter(label == "YC") %>%
+  pull(GName) %>%
+  unique()
+
+genes_YR <- bed_hits_df %>%
+  filter(label == "YR") %>%
+  pull(GName) %>%
+  unique()
+
+# 输出基因数目和部分结果
+print(length(genes_YC))  # YC对应的基因数量
+print(length(genes_YR))  # YR对应的基因数量
+
+print(genes_YC)    # 可查看部分结果
+print(genes_YR)
+}
+
+overlap_genes(bed_tss_hits)
+overlap_genes(bed_flank_hits)
+overlap_genes(bed_dual_hits)
+overlap_genes(bed_flank_tss_hits)
+```
+
+### 1.5.2 Add Annotation
+```{r}
+#提取CLNSIG内容
+clinvar_clnsig <- info(clinvar)$CLNSIG
+# 将 CLNSIG 信息添加到 vcf_hits 中
+vcf_tss_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps)]
+bed_tss_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps)]
+
+vcf_flank_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps_flank)]
+bed_flank_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps_flank)]
+
+vcf_dual_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps_dual)]
+bed_dual_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps_dual)]
+
+vcf_flank_tss_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps_flank_tss)]
+bed_flank_tss_hits$CLNSIG <- clinvar_clnsig[subjectHits(overlaps_flank_tss)]
+
+clinvar_sv <- info(clinvar)$CLNVC
+
+vcf_tss_hits$CLNVC <- clinvar_sv[subjectHits(overlaps)]
+bed_tss_hits$CLNVC <- clinvar_sv[subjectHits(overlaps)]
+
+vcf_flank_hits$CLNVC <- clinvar_sv[subjectHits(overlaps_flank)]
+bed_flank_hits$CLNVC <- clinvar_sv[subjectHits(overlaps_flank)]
+
+vcf_dual_hits$CLNVC <- clinvar_sv[subjectHits(overlaps_dual)]
+bed_dual_hits$CLNVC <- clinvar_sv[subjectHits(overlaps_dual)]
+
+vcf_flank_tss_hits$CLNVC <- clinvar_sv[subjectHits(overlaps_flank_tss)]
+bed_flank_tss_hits$CLNVC <- clinvar_sv[subjectHits(overlaps_flank_tss)]
+```
+
+
+
+###1.5.3 Plot distribution function 
+```{r}
+# 定义函数：plot_clnsig_distribution
+plot_clnsig_distribution <- function(bed_hits) {
+  # 创建数据框，提取需要的列
+  bed_df <- data.frame(
+    seqnames = seqnames(bed_hits),
+    start = start(bed_hits),
+    end = end(bed_hits),
+    GName = mcols(bed_hits)$GName,   # 提取基因名称
+    label = mcols(bed_hits)$label,   # 提取 label
+    CLNSIG = as.character(unlist(mcols(bed_hits)$CLNSIG))  # 提取 CLNSIG，并转换为字符型
+  )
+
+  # 打印 CLNSIG 和 label 的频数表
+  print(table(bed_df$CLNSIG))
+  print(table(bed_df$label))
+
+  # 创建分组数据并计算每组的数量
+  plot_data <- bed_df %>%
+    group_by(label, CLNSIG) %>%
+    summarise(count = n(), .groups = "drop")
+
+  # 绘图 + 添加数字标注
+  ggplot(plot_data, aes(x = label, y = count, fill = CLNSIG)) +
+    geom_bar(stat = "identity", position = position_dodge(width = 0.9)) +
+    geom_text(aes(label = count), 
+              position = position_dodge(width = 0.9), 
+              vjust = -0.2, size = 3) +
+    theme_minimal() +
+    labs(title = "CLNSIG Distribution bed_hits", x = "Label", y = "Counts") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+
+plot_clnsig_distribution(bed_tss_hits)
+plot_clnsig_distribution(bed_flank_hits)
+plot_clnsig_distribution(bed_dual_hits)
+```
+```{r}
+# 定义函数：plot_clnsig_distribution_by_label
+plot_clnsig_distribution_by_label <- function(bed_hits) {
+  # 创建数据框，提取需要的列
+  bed_df <- data.frame(
+    seqnames = seqnames(bed_hits),
+    start = start(bed_hits),
+    end = end(bed_hits),
+    GName = mcols(bed_hits)$GName,   # 提取基因名称
+    label = mcols(bed_hits)$label,   # 提取 label
+    CLNSIG = as.character(unlist(mcols(bed_hits)$CLNSIG))  # 提取 CLNSIG，并转换为字符型
+  )
+  
+  # 筛选包含 "benign" 或 "pathogenic" 的 CLNSIG 项，并只保留 YR 和 YC 标签
+  bed_df_filtered <- bed_df %>%
+    filter(grepl("benign|pathogenic", CLNSIG, ignore.case = TRUE)) %>%
+    filter(label %in% c("YR", "YC"))  # 只保留 YR 和 YC 标签
+  
+  # 统计每组 (CLNSIG × label) 的数量
+  plot_data <- bed_df_filtered %>%
+    group_by(CLNSIG, label) %>%
+    summarise(count = n(), .groups = "drop")
+  
+  # 绘图：x轴为 CLNSIG，y轴为 count，用颜色区分 label
+  ggplot(plot_data, aes(x = CLNSIG, y = count, fill = label)) +
+    geom_bar(stat = "identity", position = position_dodge(width = 0.8)) +
+    geom_text(aes(label = count), 
+              position = position_dodge(width = 0.8),
+              vjust = -0.2, size = 3) +
+    theme_minimal() +
+    labs(title = "Distribution of 'benign' or 'pathogenic' CLNSIG by Label",
+         x = "CLNSIG (filtered)",
+         y = "Counts") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+
+# 例子：调用函数
+plot_clnsig_distribution_by_label(bed_tss_hits)
+plot_clnsig_distribution_by_label(bed_flank_hits)
+plot_clnsig_distribution_by_label(bed_dual_hits)
+
+```
+
+
+###1.5.2 S1 plots
+```{r}
+# 定义函数：plot_clnsig_distribution_with_percentages
+plot_clnsig_distribution_with_percentages <- function(bed_hits) {
+  # 提取所需的字段
+  bed_df <- data.frame(
+    seqnames = seqnames(bed_hits),  # 提取序列名称
+    start = start(bed_hits),        # 提取起始位置
+    end = end(bed_hits),            # 提取结束位置
+    CLNSIG = as.character(unlist(mcols(bed_hits)$CLNSIG))  # 提取 CLNSIG，并转换为字符型
+  )
+  
+  # 只保留我们关心的四个 CLNSIG 分类
+  target_categories <- c("Benign", "Likely_benign", "Pathogenic/Likely_pathogenic", "Pathogenic")
+  bed_df_filtered <- bed_df[bed_df$CLNSIG %in% target_categories, ]
+  
+  # 计算每个分类的频率
+  df_summary <- as.data.frame(table(bed_df_filtered$CLNSIG))
+  
+  # 计算每个类别的百分比
+  df_summary$percent <- df_summary$Freq / sum(df_summary$Freq) * 100
+  
+  # 绘制柱状图并标注百分比
+  ggplot(df_summary, aes(x = Var1, y = Freq, fill = Var1)) +
+    geom_bar(stat = "identity") +
+    geom_text(aes(label = paste0(round(percent, 1), "%")), vjust = -0.5) +  # 标注百分比
+    labs(x = "CLNSIG Categories", y = "Frequency", title = "CLNSIG Distribution with Percentages") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))  # 调整X轴标签角度
+}
+
+# 例子：调用函数
+plot_clnsig_distribution_with_percentages(bed_tss_hits)
+plot_clnsig_distribution_with_percentages(bed_flank_hits)
+plot_clnsig_distribution_with_percentages(bed_dual_hits)
+
+```
+SV&SNV
+```{r}
+library(GenomicRanges)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+plot_snv_vs_other_by_clnsig <- function(gr_obj, region_label = "Unknown") {
+  bed_df <- as.data.frame(mcols(gr_obj))
+  bed_df$CLNSIG <- as.character(unlist(bed_df$CLNSIG))
+  bed_df$CLNVC <- trimws(tolower(bed_df$CLNVC))
+  
+  classify_variant <- function(vtype) {
+    ifelse(vtype == "single_nucleotide_variant", "SNV", "Other")
+  }
+
+  make_plot <- function(df, keyword, sig_label) {
+    df_sub <- df %>%
+      filter(grepl(keyword, CLNSIG, ignore.case = TRUE)) %>%
+      mutate(Variant_Class = classify_variant(CLNVC)) %>%
+      group_by(Variant_Class) %>%
+      summarise(Count = n(), .groups = "drop") %>%
+      mutate(Total = sum(Count),
+             Percent = round(Count / Total * 100, 1),
+             Label = paste0(Count, "\n(", Percent, "%)"))
+
+    ggplot(df_sub, aes(x = Variant_Class, y = Count, fill = Variant_Class)) +
+      geom_bar(stat = "identity") +
+      geom_text(aes(label = Label), size = 3.5) +
+      theme_minimal() +
+      labs(
+        title = paste(region_label, "-", sig_label),
+        x = "Variant Class", y = "Count"
+      )
+  }
+
+  p_benign <- make_plot(bed_df, "Benign", "Benign")
+  p_pathogenic <- make_plot(bed_df, "Pathogenic", "Pathogenic")
+
+  return(list(benign = p_benign, pathogenic = p_pathogenic))
+}
+plots_tss <- plot_snv_vs_other_by_clnsig(bed_tss_hits, "TSS")
+plots_flank <- plot_snv_vs_other_by_clnsig(bed_flank_hits, "Flank")
+plots_dual <- plot_snv_vs_other_by_clnsig(bed_dual_hits, "Dual")
+
+# 拼图展示
+final_plot <- (plots_tss$benign | plots_flank$benign | plots_dual$benign) /
+              (plots_tss$pathogenic | plots_flank$pathogenic | plots_dual$pathogenic)
+
+final_plot
+
+
+```
+```{r}
+library(GenomicRanges)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+plot_snv_vs_other_by_clnsig <- function(gr_obj, region_label = "Unknown") {
+  # 将 GRanges 对象转换为数据框
+  bed_df <- as.data.frame(mcols(gr_obj))
+  bed_df$CLNSIG <- as.character(unlist(bed_df$CLNSIG))
+  bed_df$CLNVC <- trimws(tolower(bed_df$CLNVC))
+  
+  # 自定义函数：分类变异类型
+  classify_variant <- function(vtype) {
+    ifelse(vtype == "single_nucleotide_variant", "SNV", "Other")
+  }
+
+  # 只保留以下四个CLNSIG分类
+  target_categories <- c("Benign", "Likely_benign", "Pathogenic/Likely_pathogenic", "Pathogenic")
+  
+  # 重新定义 CLNSIG 分类并将包含benign的归为一类，包含pathogenic的归为另一类
+  bed_df$CLNSIG_category <- case_when(
+    grepl("benign", bed_df$CLNSIG, ignore.case = TRUE) ~ "Benign",
+    grepl("pathogenic", bed_df$CLNSIG, ignore.case = TRUE) ~ "Pathogenic",
+    TRUE ~ "Other"
+  )
+  
+  # 只关注 "Benign" 和 "Pathogenic" 类别
+  bed_df <- bed_df %>%
+    filter(CLNSIG_category %in% c("Benign", "Pathogenic"))
+  
+  # 创建绘图的函数
+  make_plot <- function(df, sig_label) {
+    df_sub <- df %>%
+      filter(CLNSIG_category == sig_label) %>%  # 只筛选 Benign 或 Pathogenic
+      mutate(Variant_Class = classify_variant(CLNVC)) %>%
+      group_by(Variant_Class) %>%
+      summarise(Count = n(), .groups = "drop") %>%
+      mutate(Total = sum(Count),
+             Percent = round(Count / Total * 100, 1),
+             Label = paste0(Count, "\n(", Percent, "%)"))
+    
+    ggplot(df_sub, aes(x = Variant_Class, y = Count, fill = Variant_Class)) +
+      geom_bar(stat = "identity") +
+      geom_text(aes(label = Label), size = 3.5) +
+      theme_minimal() +
+      labs(
+        title = paste(region_label, "-", sig_label),
+        x = "Variant Class", y = "Count"
+      )
+  }
+
+  p_benign <- make_plot(bed_df, "Benign")
+  p_pathogenic <- make_plot(bed_df, "Pathogenic")
+
+  return(list(benign = p_benign, pathogenic = p_pathogenic))
+}
+
+# 生成 TSS, Flank 和 Dual 区域的变异分类图
+plots_tss <- plot_snv_vs_other_by_clnsig(bed_tss_hits, "TSS")
+plots_flank <- plot_snv_vs_other_by_clnsig(bed_flank_hits, "Flank")
+plots_dual <- plot_snv_vs_other_by_clnsig(bed_dual_hits, "Dual")
+
+# 拼接图表
+final_plot <- (plots_tss$benign | plots_flank$benign | plots_dual$benign) /
+              (plots_tss$pathogenic | plots_flank$pathogenic | plots_dual$pathogenic)
+
+final_plot
+
+```
+
+
+
+```{r}
+# 提取"Other"类别中的变异类型和数量
+get_other_variants <- function(gr_obj) {
+  # 将GRanges对象转换为数据框
+  bed_df <- as.data.frame(mcols(gr_obj))
+  bed_df$CLNSIG <- as.character(unlist(bed_df$CLNSIG))
+  bed_df$CLNVC <- trimws(tolower(bed_df$CLNVC))
+
+  # 将变异类型分类为SNV和Other
+  bed_df$Variant_Class <- ifelse(bed_df$CLNVC == "single_nucleotide_variant", "SNV", "Other")
+  
+  # 过滤出 "Other" 类别的变异，并统计每种变异类型的数量
+  other_variants <- bed_df %>%
+    filter(Variant_Class == "Other") %>%
+    group_by(CLNVC) %>%
+    summarise(Count = n(), .groups = "drop")
+  
+  return(other_variants)
+}
+
+# 使用函数查看 "Other" 类别中的变异类型及数量
+other_variants_tss <- get_other_variants(bed_tss_hits)
+other_variants_flank <- get_other_variants(bed_flank_hits)
+other_variants_dual <- get_other_variants(bed_dual_hits)
+
+# 打印查看结果
+print(other_variants_tss)
+print(other_variants_flank)
+print(other_variants_dual)
+
+```
+
+
+
+### 1.5.2 Variances Density
+```{r}
+# 1. 设置滑动窗口参数
+window_size <- 1  # 每个窗口长度为10bp
+step_size <- 1     # 每次滑动5bp
+
+# 2. 生成滑动窗口（展开）
+sliding_windows <- slidingWindows(flank_gr_tss, width = window_size, step = step_size)
+sliding_windows_flat <- unlist(sliding_windows)
+
+# 3. 关联每个窗口对应的 gene 信息
+sliding_windows_flat$GName <- rep(tss_gr$GName, elementNROWS(sliding_windows))
+sliding_windows_flat$label <- rep(tss_gr$label, elementNROWS(sliding_windows))
+
+# 4. 统计每个窗口内的变异数量
+variant_counts <- countOverlaps(sliding_windows, clinsnp)
+sliding_windows_flat$variant_count <- variant_counts
+
+# 5. ✅ 修复横坐标计算（避免科学计数法）
+# 计算滑窗中心点
+window_center <- round((start(sliding_windows_flat) + end(sliding_windows_flat)) / 2)
+
+# 获取每个区域的中心点（bed_gr），并按窗口数量扩展
+region_center <- round((start(tss_gr) + end(tss_gr)) / 2)
+relative_center <- rep(region_center, elementNROWS(sliding_windows))
+
+# ✅ 计算相对位置，转换为整数，避免科学计数法
+relative_pos <- as.integer(window_center - relative_center)
+
+# 6. 构建数据框
+df_window <- data.frame(
+  GName = sliding_windows_flat$GName,
+  label = sliding_windows_flat$label,
+  relative_pos = relative_pos,
+  variant_count = sliding_windows_flat$variant_count
+)
+
+# 7. 画图：变异密度曲线
+library(ggplot2)
+
+ggplot(df_window, aes(x = relative_pos, y = variant_count, color = label)) +
+  stat_summary(fun = mean, geom = "line", size = 1) +
+  xlab("Position relative to center (bp)") +
+  ylab("Mean variant count per window") +
+  ggtitle("Sliding Window Variant Density around TSS/peaks") +
+  theme_minimal() +
+  scale_color_manual(values = c("YR" = "red", "YC" = "blue"))
+
+# # 8. ✅ 可选：功能性变异统计（如 Pathogenic）
+# functional_variants <- vcf_dual_hits[grepl("Pathogenic", vcf_dual_hits$CLNSIG)]
+# variant_counts_func <- countOverlaps(sliding_windows_flat, functional_variants)
+# df_window$functional_count <- variant_counts_func
+# 
+# # 9. 画图：功能性变异密度
+# ggplot(df_window, aes(x = relative_pos, y = functional_count, color = label)) +
+#   stat_summary(fun = mean, geom = "line", size = 1) +
+#   xlab("Position relative to center (bp)") +
+#   ylab("Mean functional variant count") +
+#   ggtitle("Functional Variant Density around TSS") +
+#   theme_minimal()
+
+
+```
+```{r}
+library(ggplot2)
+
+# 1. 设置滑动窗口参数
+window_size <- 1  # 每个窗口长度为 1bp
+step_size <- 1    # 每次滑动 1bp
+
+# 2. 生成滑动窗口（展开）
+sliding_windows <- slidingWindows(flank_gr_tss, width = window_size, step = step_size)
+sliding_windows_flat <- unlist(sliding_windows)
+
+# 3. 关联每个窗口对应的 gene 信息
+sliding_windows_flat$GName <- rep(tss_gr$GName, elementNROWS(sliding_windows))
+sliding_windows_flat$label <- rep(tss_gr$label, elementNROWS(sliding_windows))
+
+# 4. 统计每个窗口内的变异数量
+variant_counts <- countOverlaps(sliding_windows, clinsnp)
+sliding_windows_flat$variant_count <- variant_counts
+
+# 5. ✅ 修复横坐标计算（避免科学计数法）
+# 计算滑窗中心点
+window_center <- round((start(sliding_windows_flat) + end(sliding_windows_flat)) / 2)
+
+# 获取每个区域的中心点（bed_gr），并按窗口数量扩展
+region_center <- round((start(tss_gr) + end(tss_gr)) / 2)
+relative_center <- rep(region_center, elementNROWS(sliding_windows))
+
+# ✅ 计算相对位置，转换为整数，避免科学计数法
+relative_pos <- as.integer(window_center - relative_center)
+
+# 6. 构建数据框
+df_window <- data.frame(
+  GName = sliding_windows_flat$GName,
+  label = sliding_windows_flat$label,
+  relative_pos = relative_pos,
+  variant_count = sliding_windows_flat$variant_count
+)
+
+# 7. 画图：不区分 YC 和 YR 标签，绘制变异密度曲线
+ggplot(df_window, aes(x = relative_pos, y = variant_count)) +
+  stat_summary(fun = mean, geom = "line", size = 1, color = "black") +
+  xlab("Position relative to center (bp)") +
+  ylab("Mean variant count per window") +
+  ggtitle("Sliding Window Variant Density around TSS/peaks") +
+  theme_minimal()
+
+```
+
+
+
+
+### 1.5.3 Filter data
+Check categories
+```{r}
+length(unlist(bed_hits$CLNSIG))
+```
+Find different genes
+```{r}
+# 提取 CLNSIG 列
+clnsig_values <- mcols(bed_hits)$CLNSIG
+
+# 检查 CLNSIG 是否为 "Benign"
+is_benign <- sapply(clnsig_values, function(x) any(x == "Pathogenic"))
+table
+
+# 过滤 GRanges 对象，只保留 CLNSIG 为 "Benign" 的行
+gr_benign <- bed_hits[is_benign]
+
+gr_benign
+
+unique(unlist(gr_benign$GName))
+```
+## 2. Pathway
+### 2.1 Gene in different CLNSIG categories
+```{r}
+pathogenic <- c("ATP5ME", "HADH", "PEX1", "ARPC1B", "SLC39A4", "RPS24", "HEXA", "GALNT3", "BRK1", "RPS10", "UQCRB", "GRHPR", "KRAS", "POLR1D", "TUFM", "ERCC1")
+pathogenic_likely_pathogenic <- c("PDXK", "CSTB", "AKR7A2", "RPS7", "HADHA", "LIAS", "SCARB2", "CHCHD2", "NDUFB9", "SLC39A4")
+benign <- c("COQ4", "MLDHR", "KRAS", "OXA1L", "ACD", "ATP5F1A", "ETHE1", "CSTB")
+likely_benign <- c("KRAS", "OXA1L", "ACD", "ATP5F1A", "ETHE1", "CSTB")
+
+```
+
+### 2.2 KEGG
+```{r}
+# 设置生物体（例如人类）
+organism <- "org.Hs.eg.db"
+install.packages(organism, character.only = TRUE)
+library(organism, character.only = TRUE)
+
+# 对每组基因进行 GSEA
+gsea_pathogenic <- enrichGO(gene = pathogenic, OrgDb = organism, keyType = "SYMBOL", ont = "BP", pvalueCutoff = 0.05)
+gsea_pathogenic_likely_pathogenic <- enrichGO(gene = pathogenic_likely_pathogenic, OrgDb = organism, keyType = "SYMBOL", ont = "BP", pvalueCutoff = 0.05)
+gsea_benign <- enrichGO(gene = benign, OrgDb = organism, keyType = "SYMBOL", ont = "BP", pvalueCutoff = 0.05)
+gsea_likely_benign <- enrichGO(gene = likely_benign, OrgDb = organism, keyType = "SYMBOL", ont = "BP", pvalueCutoff = 0.05)
+
+# 查看 GSEA 结果
+head(gsea_pathogenic)
+head(gsea_pathogenic_likely_pathogenic)
+head(gsea_benign)
+head(gsea_likely_benign)
+```
+### 2.3 Enrichment Plot
+```{r}
+# 提取显著富集的通路
+pathogenic_pathways <- gsea_pathogenic$Description
+pathogenic_likely_pathogenic_pathways <- gsea_pathogenic_likely_pathogenic$Description
+benign_pathways <- gsea_benign$Description
+likely_benign_pathways <- gsea_likely_benign$Description
+
+# 绘制维恩图
+venn.diagram(
+  x = list(
+    Pathogenic = pathogenic_pathways,
+    Pathogenic_Likely_Pathogenic = pathogenic_likely_pathogenic_pathways,
+    Benign = benign_pathways,
+    Likely_Benign = likely_benign_pathways
+  ),
+  fill = c("red", "blue", "green", "yellow"),  # 设置颜色
+  alpha = 0.5,  # 设置透明度
+  cat.cex = 1.5,  # 设置类别名称字体大小
+  cex = 1.5  # 设置数字字体大小
+)
+```
+
+
+
